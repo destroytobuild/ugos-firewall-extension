@@ -572,6 +572,42 @@
     if (layer === "post") return "Последующие правила";
     return "По умолчанию";
   }
+  // Карта «id секции -> индекс первого правила секции в текущем порядке».
+  // Строится по загруженным страницам BufferedStore и используется, чтобы
+  // повторные (несмежные) блоки одной секции не рисовали копию её заголовка.
+  function buildSectionFirstIndexMap() {
+    if (ctx && ctx.__ugFirstSectionIndex) return ctx.__ugFirstSectionIndex;
+    const map = new Map();
+    const outsideMap = new Map();
+    try {
+      const data = ctx && ctx.store && ctx.store.getData && ctx.store.getData();
+      if (data && typeof data.forEach === "function") {
+        data.forEach(function (rec, idx) {
+          try {
+            const layer = rec ? (rec.get("position_layer") || "") : "";
+            const guid = rec && rec.get("guid");
+            const sid = guid ? (state.assignments[String(guid)] || "") : "";
+            if (sid) {
+              if (!map.has(sid)) map.set(sid, idx);
+            } else if (!outsideMap.has(layer)) {
+              outsideMap.set(layer, idx);
+            }
+          } catch (e) { /* ignore */ }
+        });
+      }
+    } catch (e) { /* ignore */ }
+    if (ctx) {
+      ctx.__ugFirstSectionIndex = map;
+      ctx.__ugFirstOutsideIndex = outsideMap;
+    }
+    return map;
+  }
+  function invalidateSectionFirstIndexMap() {
+    if (ctx) {
+      ctx.__ugFirstSectionIndex = null;
+      ctx.__ugFirstOutsideIndex = null;
+    }
+  }
   function renderHeaderHtml(gi) {
     const sec = gi.ugSectionId ? getSection(gi.ugSectionId) : null;
     let html = "";
@@ -657,24 +693,84 @@
     return true;
   }
 
+  function sectionClassSuffix(id) {
+    let h = 0;
+    const str = String(id == null ? "" : id);
+    for (let i = 0; i < str.length; i++) h = ((h * 31) + str.charCodeAt(i)) >>> 0;
+    return h.toString(36);
+  }
+  function updateSectionRowStyles() {
+    try {
+      let st = document.getElementById("ug-section-row-styles");
+      if (!st && document.head) {
+        st = document.createElement("style");
+        st.id = "ug-section-row-styles";
+        document.head.appendChild(st);
+      }
+      if (!st) return;
+      st.textContent = state.sections.map((sec) => {
+        return ".x-grid-row.ug-sec-" + sectionClassSuffix(sec.id) + " > td:first-child { box-shadow: inset 4px 0 0 " + sec.color + "; }";
+      }).join("\n");
+    } catch (e) { /* ignore */ }
+  }
+
   function patchFeature(feature) {
     if (!feature.__ugPatched) {
       feature.__ugOrigSetupRowData = feature.setupRowData;
       feature.setupRowData = function (record, rowIndex, values) {
         const ret = feature.__ugOrigSetupRowData.apply(this, arguments);
         try {
-          if (values && values.isFirstRow && values.groupRenderInfo && ctx) {
+          if (!feature.__ugSeenSectionBlocks) feature.__ugSeenSectionBlocks = new Set();
+          if (!feature.__ugSeenOutsideLayers) feature.__ugSeenOutsideLayers = new Set();
+          // В шаблоне Ext rowIndex — позиция в отрисованном диапазоне, а
+          // recordIndex — абсолютный индекс записи в store. Для карты первых
+          // блоков и поиска предыдущей записи нужен абсолютный индекс.
+          const storeIndex = (values && typeof values.recordIndex === "number" && values.recordIndex >= 0)
+            ? values.recordIndex : rowIndex;
+          if (typeof storeIndex === "number") {
+            if (feature.__ugLastSetupRowIndex == null || storeIndex !== feature.__ugLastSetupRowIndex + 1) {
+              feature.__ugSeenSectionBlocks.clear();
+              feature.__ugSeenOutsideLayers.clear();
+            }
+            feature.__ugLastSetupRowIndex = storeIndex;
+          }
+          if (values && values.groupRenderInfo && ctx) {
             const gi = values.groupRenderInfo;
             const layer = record.get("position_layer") || "";
             const guid = record.get("guid");
             const sid = guid ? (state.assignments[String(guid)] || "") : "";
             const sec = sid ? getSection(sid) : null;
-            gi.ugLayer = layer;
-            gi.ugSectionId = sec ? sec.id : "";
-            let prev = null;
-            try { prev = rowIndex > 0 ? ctx.store.getAt(rowIndex - 1) : null; } catch (e) { prev = null; }
-            gi.ugFirstOfLayer = prev ? ((prev.get("position_layer") || "") !== layer) : rowIndex === 0;
-            gi.ugCount = sec ? countAssigned(sec.id) : 0;
+            if (values.isFirstRow) {
+              let repeat = false;
+              if (sec) {
+                const firstMap = buildSectionFirstIndexMap();
+                const firstIdx = firstMap.has(sec.id) ? firstMap.get(sec.id) : null;
+                if (firstIdx != null) repeat = storeIndex > firstIdx;
+                else repeat = feature.__ugSeenSectionBlocks.has(sec.id);
+                feature.__ugSeenSectionBlocks.add(sec.id);
+              } else {
+                buildSectionFirstIndexMap();
+                const outMap = (ctx && ctx.__ugFirstOutsideIndex) || new Map();
+                const firstIdx = outMap.has(layer) ? outMap.get(layer) : null;
+                if (firstIdx != null) repeat = storeIndex > firstIdx;
+                else repeat = feature.__ugSeenOutsideLayers.has(layer);
+                feature.__ugSeenOutsideLayers.add(layer);
+              }
+              gi.ugLayer = layer;
+              gi.ugSectionId = sec ? sec.id : "";
+              let prev = null;
+              try { prev = storeIndex > 0 ? ctx.store.getAt(storeIndex - 1) : null; } catch (e) { prev = null; }
+              gi.ugFirstOfLayer = prev ? ((prev.get("position_layer") || "") !== layer) : storeIndex === 0;
+              gi.ugCount = sec ? countAssigned(sec.id) : 0;
+              gi.ugSectionRepeat = repeat;
+              if (repeat) {
+                // Повторный блок секции или повторная группа «Вне секций»
+                // идёт без копии заголовка: у правил секции остаётся цветная
+                // полоса слева, остальные строки просто продолжаются.
+                values.isFirstRow = false;
+                values.needsWrap = false;
+              }
+            }
           }
         } catch (e) { /* ignore */ }
         return ret;
@@ -699,7 +795,10 @@
         const guid = record.get("guid");
         const sid = guid ? (state.assignments[String(guid)] || "") : "";
         const sec = sid ? getSection(sid) : null;
-        if (sec && sec.collapsed) cls += " ug-row-in-collapsed";
+        if (sec) {
+          cls += " ug-row-sec ug-sec-" + sectionClassSuffix(sec.id);
+          if (sec.collapsed) cls += " ug-row-in-collapsed";
+        }
       } catch (e) { /* ignore */ }
       try {
         if (analysis && analysis.flagMap) {
@@ -878,6 +977,7 @@
     try {
       store.on("load", function () {
         if (ctx && ctx.store === store) {
+          invalidateSectionFirstIndexMap();
           patchGrouper(store);
           updateSelectionUi();
           if (hasCollapsedSections()) {
@@ -887,6 +987,9 @@
           }
         }
       });
+      try { store.on("pageadd", invalidateSectionFirstIndexMap); } catch (e) { /* ignore */ }
+      try { store.on("pageremove", invalidateSectionFirstIndexMap); } catch (e) { /* ignore */ }
+      try { store.on("clear", invalidateSectionFirstIndexMap); } catch (e) { /* ignore */ }
       store.__ugLoadPatched = true;
     } catch (e) { /* ignore */ }
   }
@@ -1092,6 +1195,8 @@
     const view = ctx.view;
     const store = ctx.store;
     const seq = ++gridRefreshSeq;
+    invalidateSectionFirstIndexMap();
+    updateSectionRowStyles();
     if (!hasCollapsedSections()) {
       const wasFull = !!(view.bufferedRenderer && view.bufferedRenderer.__ugFullRender);
       const anchor = wasFull ? captureViewAnchor(view) : null;
