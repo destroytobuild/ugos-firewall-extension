@@ -42,6 +42,8 @@
   let currentContextKey = "";
   let currentDeviceName = "";
   let ctx = null;                 // { grid, store, view, feature }
+  let gridRefreshSeq = 0;         // защита от гонок при асинхронном обновлении таблицы
+  let fullRenderOrigMaxSize = null; // исходный размер кэша страниц BufferedStore
   let panelOpenWanted = false;
   let panelEl = null;
   let toastEl = null;
@@ -878,6 +880,11 @@
         if (ctx && ctx.store === store) {
           patchGrouper(store);
           updateSelectionUi();
+          if (hasCollapsedSections()) {
+            setTimeout(function () {
+              if (ctx && ctx.store === store && hasCollapsedSections()) refreshGrid();
+            }, 0);
+          }
         }
       });
       store.__ugLoadPatched = true;
@@ -901,13 +908,241 @@
     attachSelectionListener(grid);
     attachStoreLoadListener(store);
     if (storeLoaded) { try { maybeInitContextProfile(true); } catch (e) { /* ignore */ } }
-    try { view.refresh(); } catch (e) { console.warn("[UG Sections] refresh", e); }
+    refreshGrid();
     updateSelectionUi();
     return true;
   }
+
+  // ------------------------------------------------------------------ свёрнутые секции и BufferedStore
+  // ExtJS Grouping не поддерживает сворачивание групп в BufferedStore: CSS-скрытие
+  // строк ломает расчёт диапазонов BufferedRenderer (правила пропадают при
+  // прокрутке и после разворачивания). Пока есть свёрнутые секции, загружаем все
+  // страницы BufferedStore и переводим BufferedRenderer в режим отображения всех
+  // строк; тогда скрытые строки просто не занимают место в таблице, а скролл и
+  // разворачивание работают штатно. Когда свёрнутых секций нет — возвращаем
+  // обычную буферизацию.
+  function hasCollapsedSections() {
+    try {
+      return state.sections.some((s) => !!(s && s.collapsed && countAssigned(s.id) > 0));
+    } catch (e) {
+      try { return state.sections.some((s) => !!(s && s.collapsed)); } catch (e2) { return false; }
+    }
+  }
+
+  function captureViewAnchor(view) {
+    try {
+      const sc = view.getEl().dom;
+      if (!sc) return null;
+      const scTop = sc.getBoundingClientRect().top;
+      const rows = sc.querySelectorAll("tr.x-grid-row");
+      for (const n of rows) {
+        const r = n.getBoundingClientRect();
+        if (r.height > 1 && r.bottom > scTop + 1) {
+          const rec = view.getRecord(n);
+          if (rec) return { rec: rec, offset: r.top - scTop };
+        }
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function restoreAnchorFull(view, anchor, savedScrollTop) {
+    try {
+      const sc = view.getEl().dom;
+      if (!sc) return;
+      if (anchor && anchor.rec) {
+        const node = view.getNode(anchor.rec);
+        if (node) {
+          const r = node.getBoundingClientRect();
+          if (r.height > 1) {
+            const scTop = sc.getBoundingClientRect().top;
+            const delta = (r.top - scTop) - anchor.offset;
+            if (Math.abs(delta) > 1) sc.scrollTop = Math.max(0, sc.scrollTop + delta);
+            return;
+          }
+        }
+      }
+      if (typeof savedScrollTop === "number" && isFinite(savedScrollTop)) {
+        sc.scrollTop = Math.max(0, Math.min(savedScrollTop, sc.scrollHeight - sc.clientHeight));
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function ensureStorePage(store, page) {
+    return new Promise((resolve) => {
+      let cached = false;
+      try { cached = !!(store.pageCached && store.pageCached(page)); } catch (e) { cached = false; }
+      if (cached) { resolve(true); return; }
+      let done = false;
+      let timer = null;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        try { store.un("prefetch", onPrefetch); } catch (e) { /* ignore */ }
+        resolve(!!ok);
+      };
+      const onPrefetch = function (s, records, successful, operation) {
+        let pg = null;
+        try { pg = operation && (typeof operation.getPage === "function" ? operation.getPage() : operation.page); } catch (e) { pg = null; }
+        if (Number(pg) !== Number(page)) return;
+        let ok = successful !== false;
+        try { if (store.pageCached && store.pageCached(page)) ok = true; } catch (e) { /* ignore */ }
+        finish(ok);
+      };
+      try { store.on("prefetch", onPrefetch); } catch (e) { /* ignore */ }
+      timer = setTimeout(() => {
+        let ok = false;
+        try { ok = !!(store.pageCached && store.pageCached(page)); } catch (e) { ok = false; }
+        finish(ok);
+      }, 12000);
+      let pending = false;
+      try { pending = !!(store.pagePending && store.pagePending(page)); } catch (e) { pending = false; }
+      if (!pending) {
+        try { store.prefetchPage(page); } catch (e) { finish(false); }
+      }
+    });
+  }
+
+  async function ensureAllStorePages(store) {
+    if (!store || !store.isBufferedStore) return true;
+    let total = 0;
+    try { total = (typeof store.getTotalCount === "function") ? store.getTotalCount() : store.getCount(); } catch (e) { total = 0; }
+    total = Number(total) || 0;
+    const pageSize = Number(store.pageSize) || 100;
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    try {
+      const data = store.getData && store.getData();
+      if (data) {
+        if (fullRenderOrigMaxSize == null) {
+          fullRenderOrigMaxSize = (typeof data.maxSize === "number") ? data.maxSize : null;
+        }
+        if (typeof data.setMaxSize === "function") {
+          data.setMaxSize(Math.max(pages + 2, fullRenderOrigMaxSize || 0));
+        }
+      }
+    } catch (e) { /* ignore */ }
+    const missing = [];
+    for (let p = 1; p <= pages; p++) {
+      let cached = false;
+      try { cached = !!(store.pageCached && store.pageCached(p)); } catch (e) { cached = false; }
+      if (!cached) missing.push(p);
+    }
+    if (!missing.length) return true;
+    const results = await Promise.all(missing.map((p) => ensureStorePage(store, p)));
+    return results.every(Boolean);
+  }
+
+  function applyFullRenderMode(store, view) {
+    const br = view && view.bufferedRenderer;
+    if (!br) return false;
+    if (!br.__ugOrigOnViewResize) {
+      br.__ugOrigOnViewResize = br.onViewResize;
+      br.onViewResize = function (cmp) {
+        if (br.__ugFullRender) {
+          let total = 0;
+          try { total = this.store ? this.store.getCount() : 0; } catch (e) { total = 0; }
+          const sz = Math.max(1, Number(total) || 0) + 10;
+          this.viewSize = sz;
+          try { if (this.store && this.store.isBufferedStore) this.store.setViewSize(sz); } catch (e) { /* ignore */ }
+          try { if (cmp && cmp.el && cmp.el.dom) this.viewClientHeight = cmp.el.dom.clientHeight; } catch (e) { /* ignore */ }
+          return sz;
+        }
+        return br.__ugOrigOnViewResize.apply(this, arguments);
+      };
+    }
+    br.__ugFullRender = true;
+    let total = 0;
+    try { total = store.getCount(); } catch (e) { total = 0; }
+    const size = Math.max(1, Number(total) || 0) + 10;
+    br.viewSize = size;
+    try { store.setViewSize(size); } catch (e) { /* ignore */ }
+    return true;
+  }
+
+  function restoreBufferedRenderMode(view) {
+    const br = view && view.bufferedRenderer;
+    if (!br) return;
+    const wasFull = !!br.__ugFullRender;
+    br.__ugFullRender = false;
+    if (br.__ugOrigOnViewResize) {
+      try { br.onViewResize = br.__ugOrigOnViewResize; } catch (e) { /* ignore */ }
+      br.__ugOrigOnViewResize = null;
+    }
+    if (wasFull) {
+      try {
+        const h = br.viewClientHeight || (view.getHeight && view.getHeight()) || 600;
+        const rh = br.rowHeight || 30;
+        const normal = Math.max(1, Math.ceil(h / rh)) + (br.trailingBufferZone || 0) + (br.leadingBufferZone || 0);
+        br.viewSize = normal;
+        if (ctx && ctx.store && ctx.store.isBufferedStore) ctx.store.setViewSize(normal);
+      } catch (e) { /* ignore */ }
+    }
+    try {
+      if (fullRenderOrigMaxSize != null && ctx && ctx.store && ctx.store.getData) {
+        const data = ctx.store.getData();
+        if (data && typeof data.setMaxSize === "function") data.setMaxSize(fullRenderOrigMaxSize);
+      }
+    } catch (e) { /* ignore */ }
+    fullRenderOrigMaxSize = null;
+  }
+
   function refreshGrid() {
     if (!ctx || !ctx.grid || ctx.grid.isDestroyed) return;
-    try { ctx.view.refresh(); } catch (e) { console.warn("[UG Sections] refresh failed", e); }
+    const view = ctx.view;
+    const store = ctx.store;
+    const seq = ++gridRefreshSeq;
+    if (!hasCollapsedSections()) {
+      const wasFull = !!(view.bufferedRenderer && view.bufferedRenderer.__ugFullRender);
+      const anchor = wasFull ? captureViewAnchor(view) : null;
+      restoreBufferedRenderMode(view);
+      try { view.refresh(); } catch (e) { console.warn("[UG Sections] refresh failed", e); }
+      if (wasFull && anchor && anchor.rec && view.bufferedRenderer) {
+        try { view.bufferedRenderer.scrollTo(anchor.rec, false); } catch (e) { /* ignore */ }
+      }
+      return;
+    }
+    (async () => {
+      try {
+        let ok = true;
+        try { ok = await ensureAllStorePages(store); } catch (e) { ok = false; }
+        if (seq !== gridRefreshSeq) return;
+        if (!ctx || ctx.grid.isDestroyed || ctx.store !== store) return;
+        if (!hasCollapsedSections()) {
+          restoreBufferedRenderMode(view);
+          try { view.refresh(); } catch (e) { /* ignore */ }
+          return;
+        }
+        if (!ok) {
+          toast("Не удалось загрузить все правила для свёрнутой секции");
+          restoreBufferedRenderMode(view);
+          try { view.refresh(); } catch (e) { /* ignore */ }
+          return;
+        }
+        const anchor = captureViewAnchor(view);
+        let savedScroll = 0;
+        try { savedScroll = view.getEl().dom.scrollTop; } catch (e) { savedScroll = 0; }
+        applyFullRenderMode(store, view);
+        const br = view.bufferedRenderer;
+        const finishFullRender = () => {
+          if (!br || !br.__ugFullRender) return;
+          try { br.bodyTop = 0; br.setBodyTop(0); } catch (e) { /* ignore */ }
+          restoreAnchorFull(view, anchor, savedScroll);
+        };
+        try {
+          if (br && typeof br.refreshView === "function") {
+            br.nextRefreshStartIndex = 0;
+            br.refreshView(0);
+          } else {
+            view.refresh();
+          }
+        } catch (e) { console.warn("[UG Sections] full refresh failed", e); }
+        finishFullRender();
+        setTimeout(() => { if (seq === gridRefreshSeq) finishFullRender(); }, 50);
+      } catch (e) {
+        console.warn("[UG Sections] refresh (full render) failed", e);
+      }
+    })();
   }
 
   // ------------------------------------------------------------------ drag & drop: назначение правил секциям
@@ -3147,6 +3382,7 @@
         items: analysis.items.map((it) => ({ key: it.key, position: it.position, name: it.name, flags: it.flags.map((f) => ({ code: f.code, severity: f.severity, detail: f.detail })) }))
       } : null,
       pollStarted: pollStarted,
+      fullRender: !!(ctx && ctx.view && ctx.view.bufferedRenderer && ctx.view.bufferedRenderer.__ugFullRender),
       lastError: lastError,
       pollErrCount: pollErrCount
     };
